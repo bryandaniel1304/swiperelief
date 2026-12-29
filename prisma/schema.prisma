@@ -1,0 +1,152 @@
+// SwipeRelief — skema database (SQLite via Prisma)
+// Catatan: SQLite tidak mendukung enum di Prisma, jadi status/role disimpan sebagai String
+// dengan nilai yang divalidasi di lapisan aplikasi (lihat src/lib/constants.ts).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  passwordHash  String
+  name          String
+  role          String   // DEBTOR | DONOR | ADMIN
+  region        String?
+  // Donatur: tampilkan nama ke penerima? (default anonim)
+  showNameToRecipients Boolean @default(false)
+  flagged       Boolean  @default(false) // ditandai admin karena indikasi penipuan
+  createdAt     DateTime @default(now())
+
+  bills         Bill[]         @relation("DebtorBills")
+  verifiedBills Bill[]         @relation("VerifiedBy")
+  contributions Contribution[]
+  swipes        Swipe[]
+  notifications Notification[]
+  sentMessages  ThankYou[]     @relation("ThankYouFrom")
+  recvMessages  ThankYou[]     @relation("ThankYouTo")
+  auditLogs     AuditLog[]
+}
+
+model Bill {
+  id             String    @id @default(cuid())
+  debtorId       String
+  debtor         User      @relation("DebtorBills", fields: [debtorId], references: [id])
+
+  category       String    // MEDICAL | EDUCATION | RENT | UTILITIES | LOAN | OTHER
+  amount         Int       // total tagihan (Rupiah)
+  amountFunded   Int       @default(0)
+  region         String    // provinsi
+  dueDate        DateTime?
+
+  // Data penagih — HANYA untuk admin & proses pembayaran, tidak pernah dikirim ke donatur
+  creditorName    String
+  creditorAccount String   // nomor rekening/VA penagih (mock)
+  creditorRef     String?  // nomor invoice/tagihan dari penagih
+
+  // Konten yang dapat ditampilkan (dikendalikan debtor)
+  title          String    // judul singkat, mis. "Biaya rawat inap"
+  story          String?
+  alias          String?   // nama samaran pilihan debtor
+  showFirstName  Boolean   @default(false)
+  showStory      Boolean   @default(true)
+  showRegion     Boolean   @default(true)
+
+  // Dokumen bukti — disimpan di folder /uploads (di luar /public), hanya bisa diakses admin
+  documentPath   String
+  documentMime   String
+  documentHash   String    // SHA-256 untuk deteksi duplikat
+  duplicateOfId  String?   // diisi otomatis bila hash sama dengan tagihan lain
+
+  status         String    @default("PENDING") // PENDING | ACTIVE | PAID | REJECTED | FRAUD
+  adminNote      String?
+  verifiedAt     DateTime?
+  verifiedById   String?
+  verifiedBy     User?     @relation("VerifiedBy", fields: [verifiedById], references: [id])
+  paidAt         DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  contributions  Contribution[]
+  swipes         Swipe[]
+  thankYous      ThankYou[]
+
+  @@index([status, category])
+  @@index([documentHash])
+}
+
+// Setiap pembayaran (penuh/sebagian) dari donatur. Dana dikirim LANGSUNG ke penagih.
+model Contribution {
+  id          String   @id @default(cuid())
+  billId      String
+  bill        Bill     @relation(fields: [billId], references: [id])
+  donorId     String
+  donor       User     @relation(fields: [donorId], references: [id])
+  amount      Int
+  showName    Boolean  @default(false) // donatur memilih menampilkan nama ke penerima
+  payoutTo    String   // nama penagih (penerima dana)
+  payoutRef   String   @unique // referensi transfer mock
+  status      String   @default("SETTLED") // SETTLED (mock)
+  createdAt   DateTime @default(now())
+
+  thankYou    ThankYou?
+}
+
+model Swipe {
+  id        String   @id @default(cuid())
+  donorId   String
+  donor     User     @relation(fields: [donorId], references: [id])
+  billId    String
+  bill      Bill     @relation(fields: [billId], references: [id])
+  action    String   // SKIP | SAVE | HELP
+  createdAt DateTime @default(now())
+
+  @@unique([donorId, billId])
+}
+
+model ThankYou {
+  id             String       @id @default(cuid())
+  contributionId String       @unique
+  contribution   Contribution @relation(fields: [contributionId], references: [id])
+  billId         String
+  bill           Bill         @relation(fields: [billId], references: [id])
+  fromUserId     String
+  fromUser       User         @relation("ThankYouFrom", fields: [fromUserId], references: [id])
+  toUserId       String
+  toUser         User         @relation("ThankYouTo", fields: [toUserId], references: [id])
+  message        String
+  createdAt      DateTime     @default(now())
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  type      String   // BILL_VERIFIED | BILL_REJECTED | CONTRIBUTION | BILL_PAID | THANK_YOU | NEW_REVIEW
+  title     String
+  body      String
+  link      String?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, read])
+}
+
+// Log audit append-only untuk setiap tindakan penting (pelunasan, verifikasi, penandaan penipuan)
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id])
+  action     String   // BILL_CREATED | BILL_VERIFIED | BILL_REJECTED | BILL_FRAUD | PAYMENT | BILL_PAID | DUPLICATE_DETECTED ...
+  entityType String
+  entityId   String
+  details    String   // JSON string
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+}
